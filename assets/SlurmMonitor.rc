@@ -1,0 +1,97 @@
+// UTF-8 labels for the native Windows dialogs.
+#pragma code_page(65001)
+#include <windows.h>
+#include <commctrl.h>
+#include "../src/resource.h"
+
+IDI_MONITOR ICON "SlurmMonitor.ico"
+1 RT_MANIFEST "SlurmMonitor.manifest"
+
+IDD_SERVER DIALOGEX 0, 0, 288, 216
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "SSH 服务器"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "显示名称", 201, 12, 16, 55, 10
+    EDITTEXT        IDC_NAME, 76, 13, 198, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "主机", 202, 12, 39, 55, 10
+    EDITTEXT        IDC_HOST, 76, 36, 138, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "端口", 203, 219, 39, 21, 10
+    EDITTEXT        IDC_PORT, 241, 36, 33, 15, ES_NUMBER | WS_TABSTOP
+    LTEXT           "用户名", 204, 12, 62, 55, 10
+    EDITTEXT        IDC_USER, 76, 59, 198, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    LTEXT           "身份验证", 205, 12, 85, 55, 10
+    COMBOBOX        IDC_AUTH, 76, 82, 198, 50, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "私钥文件", IDC_KEY_LABEL, 12, 108, 55, 10
+    EDITTEXT        IDC_KEY_PATH, 76, 105, 151, 15, ES_AUTOHSCROLL | WS_TABSTOP
+    CONTROL         "浏览…", IDC_BROWSE, "Button", BS_OWNERDRAW | WS_TABSTOP, 232, 105, 42, 15
+    LTEXT           "私钥口令", IDC_SECRET_LABEL, 12, 131, 55, 10
+    EDITTEXT        IDC_SECRET, 76, 128, 198, 15, ES_PASSWORD | ES_AUTOHSCROLL | WS_TABSTOP
+    AUTOCHECKBOX    "启用此服务器的监控", IDC_ENABLED, 76, 153, 181, 12, WS_TABSTOP
+    LTEXT           "首次连接前可在「服务器」页核验 SSH 主机指纹。", 206, 12, 174, 262, 12
+    CONTROL         "保存", IDOK, "Button", BS_OWNERDRAW | WS_TABSTOP, 165, 192, 52, 16
+    CONTROL         "取消", IDCANCEL, "Button", BS_OWNERDRAW | WS_TABSTOP, 222, 192, 52, 16
+END
+
+IDD_SETTINGS DIALOGEX 0, 0, 251, 186
+STYLE DS_SETFONT | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "监控设置"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "刷新间隔（秒）", 207, 12, 16, 90, 10
+    EDITTEXT        IDC_INTERVAL, 112, 13, 48, 15, ES_NUMBER | WS_TABSTOP
+    LTEXT           "3–86400 秒", 208, 166, 16, 75, 10
+    AUTOCHECKBOX    "仅在点击查看时刷新（关闭自动刷新）", IDC_REFRESH_ON_VIEW, 12, 37, 226, 12, WS_TABSTOP
+    AUTOCHECKBOX    "仅在指定时段自动刷新", IDC_REFRESH_WINDOW, 12, 55, 226, 12, WS_TABSTOP
+    COMBOBOX        IDC_WINDOW_START, 24, 71, 64, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "至", 212, 94, 74, 14, 10
+    COMBOBOX        IDC_WINDOW_END, 112, 71, 64, 120, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    AUTOCHECKBOX    "发送作业状态通知", IDC_NOTIFICATIONS, 12, 93, 226, 12, WS_TABSTOP
+    AUTOCHECKBOX    "登录 Windows 时启动", IDC_AUTOSTART, 12, 111, 226, 12, WS_TABSTOP
+    LTEXT           "任务卡片大小", 211, 12, 133, 90, 10
+    COMBOBOX        IDC_CARD_SCALE, 112, 129, 126, 90, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    CONTROL         "保存", IDOK, "Button", BS_OWNERDRAW | WS_TABSTOP, 132, 160, 50, 16
+    CONTROL         "取消", IDCANCEL, "Button", BS_OWNERDRAW | WS_TABSTOP, 189, 160, 50, 16
+END
+
+IDD_XSHELL DIALOGEX 0, 0, 398, 244
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "从 Xshell 导入服务器"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "选择需要导入的 SSH 会话", 209, 12, 12, 372, 12
+    LTEXT           "", IDC_XSHELL_SOURCE, 12, 33, 227, 12, SS_ENDELLIPSIS
+    CONTROL         "选择文件…", IDC_XSHELL_FILES, "Button", BS_OWNERDRAW | WS_TABSTOP, 242, 29, 68, 16
+    CONTROL         "选择文件夹…", IDC_XSHELL_FOLDER, "Button", BS_OWNERDRAW | WS_TABSTOP, 317, 29, 69, 16
+    CONTROL         "", IDC_XSHELL_SESSIONS, "SysListView32", LVS_REPORT | LVS_NOSORTHEADER | WS_TABSTOP, 12, 55, 374, 128
+    LTEXT           "", IDC_XSHELL_STATUS, 12, 190, 374, 12, SS_ENDELLIPSIS
+    LTEXT           "导入后，在「服务器」页填写密码或选择私钥，再启用监控。", 210, 12, 206, 374, 12
+    CONTROL         "全选", IDC_XSHELL_ALL, "Button", BS_OWNERDRAW | WS_TABSTOP, 12, 222, 53, 15
+    CONTROL         "导入", IDOK, "Button", BS_OWNERDRAW | WS_TABSTOP, 273, 222, 52, 15
+    CONTROL         "取消", IDCANCEL, "Button", BS_OWNERDRAW | WS_TABSTOP, 334, 222, 52, 15
+END
+
+1 VERSIONINFO
+FILEVERSION 1,2,0,0
+PRODUCTVERSION 1,2,0,0
+FILEFLAGSMASK 0x3fL
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "FileDescription", "Slurm 集群监控"
+            VALUE "FileVersion", "1.2.0"
+            VALUE "InternalName", "SlurmMonitor"
+            VALUE "OriginalFilename", "SlurmMonitor.exe"
+            VALUE "ProductName", "Slurm 集群监控"
+            VALUE "ProductVersion", "1.2.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

@@ -1,0 +1,11 @@
+/.build/
+/release/
+*.key
+*.pem
+*.ppk
+*.xsh
+settings.ini
+finished.dat
+neb_history.dat
+known_hosts
+*.tmp
