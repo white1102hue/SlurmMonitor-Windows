@@ -56,11 +56,15 @@ struct Server {
 
 struct Config {
     static constexpr int minimumInterval = 3;
-    static constexpr int maximumInterval = 86400;
+    static constexpr int maximumInterval = 604800; // 最长每 7 天自动刷新一次。
     static constexpr int maximumServers = 32;
     int interval = 30;
     bool notifications = true;
     bool paused = false;
+    // 定时、查看和手机推送互相独立。
+    bool autoRefresh = true;
+    bool ntfyEnabled = false;
+    std::wstring ntfyTopic, ntfyToken;
     bool refreshOnView = false;
     bool refreshWindowEnabled = false;
     int refreshStartHour = 8;
@@ -76,6 +80,8 @@ struct Config {
 };
 
 inline constexpr std::time_t historyWindow = 2 * 60 * 60;
+// 删除记录独立保留 14 天，覆盖迟到的记账结果。
+inline constexpr std::time_t dismissalWindow = 14 * 24 * 60 * 60;
 inline constexpr size_t dismissalLimit = 4096;
 std::time_t accountingTime(std::wstring_view utc);
 std::wstring accountingStamp(std::time_t time);

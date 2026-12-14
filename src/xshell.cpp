@@ -517,6 +517,8 @@ std::optional<std::wstring> findMatchingWinScpSite(const Server& server) {
                       0, KEY_READ, &sessionsKey) != ERROR_SUCCESS) {
         return {};
     }
+    // 路径转换或字符串分配异常时也释放注册表句柄。
+    const std::unique_ptr<std::remove_pointer_t<HKEY>, decltype(&RegCloseKey)> sessions(sessionsKey, RegCloseKey);
     const auto targetHost = normalizeHost(server.host);
     const auto targetUser = trim(server.user);
     const int targetPort = server.port > 0 ? server.port : 22;
@@ -526,8 +528,7 @@ std::optional<std::wstring> findMatchingWinScpSite(const Server& server) {
         wchar_t name[512]{};
         DWORD nameLen = ARRAYSIZE(name);
         const auto err = RegEnumKeyExW(sessionsKey, index, name, &nameLen, nullptr, nullptr, nullptr, nullptr);
-        if (err == ERROR_NO_MORE_ITEMS) break;
-        if (err != ERROR_SUCCESS) continue;
+        if (err != ERROR_SUCCESS) break;
         if (_wcsicmp(name, L"Default%20Settings") == 0) continue;
 
         HKEY siteKey = nullptr;
@@ -546,7 +547,6 @@ std::optional<std::wstring> findMatchingWinScpSite(const Server& server) {
             matched = percentDecodeUtf8(name);
         }
     }
-    RegCloseKey(sessionsKey);
     return matched;
 }
 
@@ -586,7 +586,14 @@ std::wstring cleanWorkDirInput(std::wstring_view workDir) {
     return dir;
 }
 
-std::wstring launchProcess(const fs::path& exe, std::wstring commandLine) {
+std::wstring launchProcess(const fs::path& exe, std::wstring commandLine, std::wstring_view directory = {}) {
+    // 仅由 UI 线程调用。WinSCP 默认向空闲实例转交会话，不强制新实例。
+    // 拦截同一客户端、会话、目录的连击，不保留外部进程或窗口句柄。
+    static std::wstring lastCommand, lastDirectory;
+    static ULONGLONG lastLaunch = 0;
+    if (commandLine == lastCommand && directory == lastDirectory && GetTickCount64() - lastLaunch < 3000)
+        return {};
+    auto original = commandLine;
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -596,6 +603,9 @@ std::wstring launchProcess(const fs::path& exe, std::wstring commandLine) {
     }
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
+    lastCommand = std::move(original);
+    lastDirectory = directory;
+    lastLaunch = GetTickCount64();
     return {};
 }
 
@@ -705,7 +715,7 @@ std::wstring shellSingleQuote(std::wstring_view text) {
     return quoted;
 }
 
-std::wstring openInWinScp(const Server& server, std::wstring_view workDir) {
+std::wstring openInWinScp(const Server& server, std::wstring_view workDir) try {
     const auto exe = findWinScp();
     if (exe.empty()) return L"未找到 WinSCP.exe，请先安装 WinSCP。";
     if (const auto savedSite = findMatchingWinScpSite(server)) {
@@ -720,9 +730,11 @@ std::wstring openInWinScp(const Server& server, std::wstring_view workDir) {
         cmd += L" /privatekey=" + quoteArgument(server.keyPath);
     }
     return launchProcess(exe, std::move(cmd));
+} catch (...) {
+    return L"无法打开 WinSCP，请检查安装路径和会话设置。";
 }
 
-std::wstring openInXshell(const Server& server, std::wstring_view workDir) {
+std::wstring openInXshell(const Server& server, std::wstring_view workDir) try {
     const auto exe = findXshell();
     if (exe.empty()) return L"未找到 Xshell.exe，请先安装 Xshell。";
     const auto matched = findMatchingXsh(server);
@@ -868,7 +880,9 @@ std::wstring openInXshell(const Server& server, std::wstring_view workDir) {
             if (!writeUtf16LeBom(outPath, joined)) return L"无法写入临时 Xshell 会话文件。";
         }
     }
-    return launchProcess(exe, quoteArgument(exe.wstring()) + L" " + quoteArgument(outPath.wstring()));
+    return launchProcess(exe, quoteArgument(exe.wstring()) + L" " + quoteArgument(outPath.wstring()), dir);
+} catch (...) {
+    return L"无法打开 Xshell，请检查安装路径和会话目录。";
 }
 
 } // namespace slurm

@@ -1695,9 +1695,12 @@ bool appendNebHistory(const std::wstring& path, std::wstring_view serverId, std:
 
 VaspWindow::VaspWindow(HINSTANCE instance) : instance_(instance) {}
 
-VaspWindow::~VaspWindow() { close(); }
+VaspWindow::~VaspWindow() { close(); cancel(); }
 
 void VaspWindow::open(HWND anchor, const Server& server, const Job& job, bool demo, bool docked, bool pinned) {
+    if (opening_ || closing_ || !IsWindow(anchor)) return;
+    opening_ = true;
+    struct ResetOpening { bool& flag; ~ResetOpening() { flag = false; } } reset{opening_};
     const bool same = window_ && server_.id == server.id && job_.id == job.id && job_.end == job.end;
     const bool taskChanged = same && (job_.taskCurrent != job.taskCurrent || job_.taskTotal != job.taskTotal ||
                                       job_.taskName != job.taskName);
@@ -1774,6 +1777,8 @@ void VaspWindow::open(HWND anchor, const Server& server, const Job& job, bool de
         layout();
     }
 
+    // 创建和定位会同步派发激活消息，窗口可能已关闭。
+    if (!window_) return;
     const auto title = L"作业收敛详情 · " + job_.name + L" #" + job_.id;
     SetWindowTextW(window_, title.c_str());
     if (!same || taskChanged) {
@@ -1782,8 +1787,9 @@ void VaspWindow::open(HWND anchor, const Server& server, const Job& job, bool de
     } else {
         update();
     }
+    if (!window_) return;
     ShowWindow(window_, SW_SHOW);
-    if (SetForegroundWindow(window_)) SetFocus(window_);
+    if (window_ && SetForegroundWindow(window_) && window_) SetFocus(window_);
 }
 
 void VaspWindow::syncToFlyout() {
@@ -1836,12 +1842,14 @@ bool VaspWindow::translate(MSG& message) {
 }
 
 void VaspWindow::close() {
-    if (!window_) return;
+    if (!window_ || closing_) return;
+    closing_ = true;
     const auto owner = docked_ ? ownerFlyout_ : nullptr;
     docked_ = false;
     pinned_ = false;
     ownerFlyout_ = nullptr;
     DestroyWindow(window_);
+    closing_ = false;
     if (owner && IsWindowVisible(owner)) {
         SetForegroundWindow(owner);
         SetFocus(owner);
@@ -2051,6 +2059,8 @@ void VaspWindow::cancel() {
 }
 
 void VaspWindow::collect() {
+    // 空 HWND 的 SetTimer 会创建线程计时器，且不能覆盖仍需 join 的线程。
+    if (!window_ || closing_ || worker_.joinable()) return;
     feedback_.clear();
     hover_.reset();
     if (demo_) {
@@ -2100,13 +2110,13 @@ void VaspWindow::collect() {
                         result_.message = std::move(reply.error);
                     }
                 }
-            } catch (const std::exception&) {
+            } catch (...) {
                 result_ = {};
-                result_.message = L"后台采集无法完成。";
+                try { result_.message = L"后台采集无法完成。"; } catch (...) {}
             }
             ready_.store(true, std::memory_order_release);
         });
-    } catch (const std::system_error&) {
+    } catch (...) {
         cancel();
         data_.message = L"无法创建后台采集线程。";
     }
@@ -2114,6 +2124,7 @@ void VaspWindow::collect() {
 }
 
 void VaspWindow::update() {
+    if (!window_ || closing_) return;
     syncHistoryCombo();
     const bool isNeb = neb();
     const auto& pts = isNeb ? activeNebPoints() : data_.points;
@@ -2211,8 +2222,18 @@ LRESULT VaspWindow::message(UINT msg, WPARAM wp, LPARAM lp) {
         trackingMouse_ = false;
         return 0;
     case WM_CLOSE: close(); return 0;
+    case WM_APP + 30: {
+        // 延后到激活消息返回后处理，避免递归进入 DestroyWindow。
+        const HWND focus = GetForegroundWindow();
+        if (!opening_ && !closing_ && docked_ && !pinned_ && IsWindowVisible(window_) &&
+            focus != window_ && focus != ownerFlyout_ && !IsChild(window_, focus)) {
+            if (ownerFlyout_ && IsWindowVisible(ownerFlyout_)) ShowWindow(ownerFlyout_, SW_HIDE);
+            close();
+        }
+        return 0;
+    }
     case WM_ACTIVATE:
-        if (docked_ && !pinned_ && LOWORD(wp) == WA_INACTIVE && IsWindowVisible(window_)) {
+        if (!closing_ && docked_ && !pinned_ && LOWORD(wp) == WA_INACTIVE && IsWindowVisible(window_)) {
             const auto next = reinterpret_cast<HWND>(lp);
             if (next && ownerFlyout_ && (next == ownerFlyout_ || IsChild(ownerFlyout_, next))) break;
             if (next && histSelect_) {
@@ -2220,8 +2241,7 @@ LRESULT VaspWindow::message(UINT msg, WPARAM wp, LPARAM lp) {
                 info.cbSize = sizeof(info);
                 if (GetComboBoxInfo(histSelect_, &info) && (next == info.hwndList || next == info.hwndCombo)) break;
             }
-            if (ownerFlyout_ && IsWindowVisible(ownerFlyout_)) ShowWindow(ownerFlyout_, SW_HIDE);
-            close();
+            PostMessageW(window_, WM_APP + 30, 0, 0);
         }
         return 0;
     case WM_NCHITTEST: {
@@ -2316,19 +2336,24 @@ LRESULT VaspWindow::message(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_NOTIFY: {
         const auto* notice = reinterpret_cast<const NMHDR*>(lp);
-        if (notice->hwndFrom != table_ || notice->code != LVN_GETDISPINFOW) break;
+        if (!notice || !table_ || notice->hwndFrom != table_ || notice->code != LVN_GETDISPINFOW) break;
         auto& item = reinterpret_cast<NMLVDISPINFOW*>(lp)->item;
         const auto& pts = activeNebPoints();
-        if ((item.mask & LVIF_TEXT) && item.iItem >= 0 && static_cast<size_t>(item.iItem) < pts.size()) {
+        // 使用列表提供的缓冲区，避免回调重入后字符串指针失效。
+        if (!(item.mask & LVIF_TEXT) || !item.pszText || item.pszText == LPSTR_TEXTCALLBACKW ||
+            item.cchTextMax <= 0) return 0;
+        item.pszText[0] = 0;
+        if (item.iItem >= 0 && static_cast<size_t>(item.iItem) < pts.size()) {
+            std::wstring cellText;
             const auto& point = pts[item.iItem];
             switch (item.iSubItem) {
-            case 0: cellText_ = std::to_wstring(point.index); break;
-            case 1: cellText_ = vaspNumber(point.force); break;
-            case 2: cellText_ = vaspNumber(point.energy); break;
-            case 3: cellText_ = vaspNumber(point.relative); break;
-            default: cellText_.clear(); break;
+            case 0: cellText = std::to_wstring(point.index); break;
+            case 1: cellText = vaspNumber(point.force); break;
+            case 2: cellText = vaspNumber(point.energy); break;
+            case 3: cellText = vaspNumber(point.relative); break;
+            default: cellText.clear(); break;
             }
-            item.pszText = cellText_.data();
+            lstrcpynW(item.pszText, cellText.c_str(), item.cchTextMax);
         }
         return 0;
     }

@@ -97,7 +97,8 @@ private:
     Handle stop_;
     std::thread worker_;
     std::atomic<bool> ready_{false};
-    std::wstring cellText_;
+    // 防止切换焦点时递归打开或销毁窗口。
+    bool opening_ = false, closing_ = false;
 };
 
 } // namespace slurm

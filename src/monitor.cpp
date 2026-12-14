@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -897,8 +898,9 @@ void JobTracker::collect(std::string_view raw, const Server& server, std::time_t
         std::vector<Job> stillAwaiting;
         stillAwaiting.reserve(snapshot.awaiting.size());
         for (auto& job : snapshot.awaiting) {
+            // 已尝试查询记账时缩短等待，无记账响应时仍保留 60 秒兜底。
             const bool readyToPromote = job.awaitingSince > 0 &&
-                ((batch.historyQueried && now - job.awaitingSince >= 15) ||
+                ((batch.historyQueried && now - job.awaitingSince >= 10) ||
                  now - job.awaitingSince >= 60);
             if (readyToPromote) {
                 job.state = L"ENDED_UNCONFIRMED";
@@ -957,16 +959,43 @@ struct Monitor::Worker {
     std::wstring id;
     Handle stop, wake;
     std::thread thread;
+    std::atomic<bool> sampling{false}; // 定时采集也参与查看防抖
 
-    void poll(HWND window, Server server, int interval, bool refreshOnView, RefreshWindow windowCfg,
-              unsigned generation, JobTracker& tracker) {
+    void poll(HWND window, Server server, int interval, bool autoRefresh, RefreshWindow windowCfg,
+              unsigned generation, JobTracker& tracker) noexcept {
+        // 线程入口兜底，断开异常会话并向界面发送失败快照，保留后续刷新能力。
+        for (;;) {
+            try {
+                pollSession(window, server, interval, autoRefresh, windowCfg, generation, tracker);
+                return;
+            } catch (...) {
+                sampling = false;
+                try {
+                    auto update = std::make_unique<Update>(Update{server.id, generation, tracker.snapshot, {}});
+                    update->snapshot.error = L"后台采集异常，请重试。";
+                    update->snapshot.partitionsStale = update->snapshot.partitionsSampled != 0;
+                    if (PostMessageW(window, monitorMessage, 0, reinterpret_cast<LPARAM>(update.get())))
+                        update.release();
+                } catch (...) {}
+                if (WaitForSingleObject(stop.get(), 1000) != WAIT_TIMEOUT) return;
+            }
+        }
+    }
+
+    void pollSession(HWND window, const Server& server, int interval, bool autoRefresh, RefreshWindow windowCfg,
+                     unsigned generation, JobTracker& tracker) {
         SshSession session;
         ULONGLONG lastHistory = 0, lastPartitions = 0, lastProgress = 0;
         int failures = 0;
-        bool manual = refreshOnView;
+        // 四次 3 秒等待可跨过 10 秒门槛，同时限制连续补查次数。
+        constexpr DWORD quickRetryMs = 3000;
+        constexpr int maxQuickRetries = 4;
+        int quickRetries = 0;
+        bool quickRetry = false;
+        bool manual = false;
         const HANDLE signals[]{stop.get(), wake.get()};
         for (;;) {
-            if (refreshOnView) {
+            if (!autoRefresh && !quickRetry) {
                 const DWORD waitMs = session.connected() ? 90000 : INFINITE;
                 const auto signal = WaitForMultipleObjects(ARRAYSIZE(signals), signals, FALSE, waitMs);
                 if (signal == WAIT_TIMEOUT) {
@@ -975,7 +1004,7 @@ struct Monitor::Worker {
                 }
                 if (signal == WAIT_OBJECT_0 || signal == WAIT_FAILED) break;
                 manual = true;
-            } else if (windowCfg.enabled && !manual) {
+            } else if (windowCfg.enabled && !manual && !quickRetry) {
                 Config checkCfg;
                 checkCfg.refreshWindowEnabled = windowCfg.enabled;
                 checkCfg.refreshStartHour = windowCfg.startHour;
@@ -995,9 +1024,10 @@ struct Monitor::Worker {
                 }
                 if (stopped) break;
             }
+            sampling = true;
             const auto now = GetTickCount64();
             const auto sampledAt = std::time(nullptr);
-            const bool history = !lastHistory || now - lastHistory >= 60000 ||
+            const bool history = quickRetry || !lastHistory || now - lastHistory >= 60000 ||
                                  !tracker.snapshot.awaiting.empty() || (manual && now - lastHistory >= 15000);
             const bool partitions = !lastPartitions || now - lastPartitions >= 30000 ||
                                     (manual && now - lastPartitions >= 10000);
@@ -1011,7 +1041,7 @@ struct Monitor::Worker {
                 session.disconnect();
                 reply = session.collect(server, script, stop.get());
             }
-            if (reply.stopped) break;
+            if (reply.stopped) { sampling = false; break; }
 
             std::vector<Notice> notices;
             if (!reply.error.empty()) {
@@ -1022,7 +1052,17 @@ struct Monitor::Worker {
                 lastPartitions = 0;
                 failures = std::min(failures + 1, 6);
             } else {
+                std::unordered_set<std::wstring> previousAwaiting;
+                if (quickRetries > 0) {
+                    for (const auto& job : tracker.snapshot.awaiting) previousAwaiting.insert(job.id);
+                }
                 tracker.collect(reply.output, server, sampledAt, notices, partitions);
+                // 仅新增的待记账作业或清空队列才重置补查预算，旧条目无响应时照常消耗预算。
+                if (tracker.snapshot.awaiting.empty() ||
+                    (quickRetries > 0 && std::any_of(tracker.snapshot.awaiting.begin(), tracker.snapshot.awaiting.end(),
+                        [&](const auto& job) { return !previousAwaiting.contains(job.id); }))) {
+                    quickRetries = 0;
+                }
                 failures = tracker.snapshot.error.empty() ? 0 : std::min(failures + 1, 6);
                 if (history) lastHistory = now;
                 if (partitions) lastPartitions = now;
@@ -1031,10 +1071,16 @@ struct Monitor::Worker {
             auto update = std::make_unique<Update>(Update{server.id, generation, tracker.snapshot, std::move(notices)});
             if (PostMessageW(window, monitorMessage, 0, reinterpret_cast<LPARAM>(update.get()))) update.release();
 
-            if (refreshOnView) continue;
+            sampling = false;
+            quickRetry = autoRefresh && !tracker.snapshot.awaiting.empty() && quickRetries < maxQuickRetries;
+            if (!autoRefresh && !quickRetry) continue;
             const auto delay = failures ? std::max(interval, std::min(300, 5 << failures)) : interval;
-            const auto signal = WaitForMultipleObjects(ARRAYSIZE(signals), signals, FALSE, delay * 1000);
+            // 先以 64 位计算毫秒值，再安全转换为 Windows 等待参数。
+            const DWORD waitMs = quickRetry ? quickRetryMs :
+                static_cast<DWORD>(std::min<long long>(delay, Config::maximumInterval) * 1000LL);
+            const auto signal = WaitForMultipleObjects(ARRAYSIZE(signals), signals, FALSE, waitMs);
             if (signal == WAIT_OBJECT_0 || signal == WAIT_FAILED) break;
+            if (quickRetry) ++quickRetries;
             manual = signal == WAIT_OBJECT_0 + 1;
         }
         session.disconnect();
@@ -1067,7 +1113,7 @@ std::vector<Update> Monitor::start(HWND window, const Config& config, unsigned g
                 const RefreshWindow winCfg{config.refreshWindowEnabled, config.refreshStartHour,
                                            config.refreshEndHour};
                 worker->thread = std::thread(&Worker::poll, worker.get(), window, server, config.interval,
-                                             config.refreshOnView, winCfg, generation, std::ref(tracker));
+                                             config.autoRefresh, winCfg, generation, std::ref(tracker));
                 workers_.push_back(std::move(worker));
                 continue;
             } catch (const std::system_error& error) {
@@ -1090,6 +1136,12 @@ std::unordered_set<std::wstring> Monitor::refresh() {
         if (SetEvent(worker->wake.get())) refreshing.insert(worker->id);
     }
     return refreshing;
+}
+
+bool Monitor::sampling() const {
+    return std::any_of(workers_.begin(), workers_.end(), [](const auto& worker) {
+        return worker->sampling.load();
+    });
 }
 
 void Monitor::stop() {

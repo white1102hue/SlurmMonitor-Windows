@@ -195,6 +195,7 @@ LRESULT App::flyoutMessage(UINT msg, WPARAM wp, LPARAM lp) {
         std::wstring key;
         if (row >= 0) {
             const auto& item = flyoutRow(row);
+            if (!item.server || !item.job) return 0;
             key = completionKey(item.server->id, item.job->id, item.job->end);
         }
         RECT area{};
@@ -223,6 +224,8 @@ LRESULT App::flyoutMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 toggleFlyoutServer(pressedChip);
             } else if (row >= 0 && key == pressed && dismiss == pressedDismiss) {
                 const auto& item = flyoutRow(row);
+                if (!item.server || !item.job || completionKey(item.server->id, item.job->id, item.job->end) != pressed)
+                    return 0;
                 if (dismiss) {
                     if (item.job && item.job->state == L"AWAITING_ACCOUNTING") dismissAwaiting(item);
                     else clearFinished(&item);
@@ -291,7 +294,7 @@ LRESULT App::flyoutMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_NOTIFY: {
         auto* info = reinterpret_cast<NMTTDISPINFOW*>(lp);
-        if (info->hdr.hwndFrom == flyoutTooltip_ && info->hdr.code == TTN_GETDISPINFOW) {
+        if (info && flyoutTooltip_ && info->hdr.hwndFrom == flyoutTooltip_ && info->hdr.code == TTN_GETDISPINFOW) {
             const auto target = reinterpret_cast<HWND>(info->hdr.idFrom);
             const int direction = info->hdr.idFrom == nodesTip ? 0 : GetDlgCtrlID(target) == PreviousNodes ? -1 : 1;
             flyoutTipText_ = nodesTooltip(direction);
@@ -302,6 +305,7 @@ LRESULT App::flyoutMessage(UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CLOSE: hideFlyout(); return 0;
     case WM_NCDESTROY: {
+        SetWindowLongPtrW(flyout_, GWLP_USERDATA, 0);
         const auto result = DefWindowProcW(flyout_, msg, wp, lp);
         flyout_ = nullptr;
         flyoutTooltip_ = nullptr;
@@ -417,7 +421,7 @@ void App::showFlyout(bool useCursorFallback) {
         }
     }
     if (!IsWindowVisible(flyout_)) {
-        flyoutFonts_.load(flyoutDpi_, config_.flyoutCardScale);
+        // 字体已在创建、DPI 或缩放变化时更新，重复展开直接复用。
         cachedChipsDirty_ = true;
         updateFlyoutTheme();
         POINT cursor{};
@@ -528,6 +532,11 @@ const std::vector<ServerChip>& App::flyoutServerChips(int width, int& stripHeigh
     const int chipH = 24, gapX = 6, gapY = 5, maxX = width - margin;
     const HWND targetWindow = flyout_ ? flyout_ : main_;
     const HDC dc = targetWindow ? GetDC(targetWindow) : nullptr;
+    // 芯片文本分配失败也要归还窗口 DC。
+    struct ReleaseWindowDC {
+        HWND window; HDC dc;
+        ~ReleaseWindowDC() { if (dc) ReleaseDC(window, dc); }
+    } release{targetWindow, dc};
     int x = margin, y = flyoutTopBar + 6;
     for (const auto& node : overview_.serverNodes) {
         int textW = static_cast<int>(node.name.size()) * 11;
@@ -556,7 +565,6 @@ const std::vector<ServerChip>& App::flyoutServerChips(int width, int& stripHeigh
         cachedChips_.push_back(std::move(chip));
         x += chipW + gapX;
     }
-    if (dc) ReleaseDC(targetWindow, dc);
     cachedChipsStripHeight_ = (y + chipH + 6) - flyoutTopBar;
     stripHeight = cachedChipsStripHeight_;
     return cachedChips_;
@@ -659,13 +667,15 @@ int App::flyoutContentHeight() const {
     return 2 * flyoutBodyPadding + (active + recent) * flyoutRowHeight() + (recent ? flyoutRecentHeading : 0);
 }
 
-const Row& App::flyoutRow(int index) const {
+Row App::flyoutRow(int index) const {
+    // 刷新或释放鼠标捕获后，原行号可能已失效。
+    if (index < 0 || index >= flyoutActiveCount() + flyoutRecentCount()) return {};
     for (const auto* rows : {&flyoutRunning_, &flyoutPending_, &flyoutOther_, &flyoutAwaiting_}) {
         const int count = static_cast<int>(rows->size());
         if (index < count) return (*rows)[index];
         index -= count;
     }
-    return flyoutRecent_[index];
+    return static_cast<size_t>(index) < flyoutRecent_.size() ? flyoutRecent_[index] : Row{};
 }
 
 int App::flyoutHoverRow(POINT point) const {
@@ -689,12 +699,14 @@ int App::flyoutScrollLimit() const {
 }
 
 void App::layoutFlyout() {
+    if (!flyout_ || closing_) return;
     RECT area{};
     GetClientRect(flyout_, &area);
     const auto w = logical(area.right, flyoutDpi_), h = logical(area.bottom, flyoutDpi_);
     const auto s = [this](int value) { return scaled(value, flyoutDpi_); };
     const auto button = [&](int id, int x, int y, int width, int height, bool visible = true) {
         const auto control = GetDlgItem(flyout_, id);
+        if (!control) return;
         if (!visible && GetFocus() == control) SetFocus(flyout_);
         SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(flyoutFonts_.get(Font::Button)), FALSE);
         SetWindowPos(control, nullptr, s(x), s(y), s(x + width) - s(x), s(y + height) - s(y),

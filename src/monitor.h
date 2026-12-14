@@ -100,6 +100,7 @@ public:
     ~Monitor();
     std::vector<Update> start(HWND window, const Config& config, unsigned generation);
     std::unordered_set<std::wstring> refresh();
+    bool sampling() const;
     void stop();
 
 private:

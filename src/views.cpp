@@ -21,14 +21,17 @@ constexpr int margin = 24, tabsTop = 148, tableTop = 190;
 class Paint {
 public:
     Paint(HDC device, RECT area, UINT dpi, const Fonts* fonts, bool glass = false)
-        : device_(device), dc_(device), area_(area), dpi_(dpi), fonts_(fonts), glass_(glass) {
-        if (area.right <= area.left || area.bottom <= area.top) return;
-        if (glass_) {
+        : device_(device), dc_(device), area_(area), dpi_(dpi), fonts_(fonts) {
+        // 仅在 DIB、像素和后台 DC 全部可用后启用玻璃合成。
+        const auto w = static_cast<long long>(area.right) - area.left;
+        const auto h = static_cast<long long>(area.bottom) - area.top;
+        if (!device || w <= 0 || h <= 0 || w > 32768 || h > 32768 || w * h > 33554432) return;
+        if (glass) {
             // Allocate the backing pixels before acquiring any GDI resources.
             try {
                 glassPixels_.resize(static_cast<size_t>(area.right - area.left) * (area.bottom - area.top));
-            } catch (const std::bad_alloc&) {
-                glass_ = false;
+            } catch (...) {
+                glass = false;
             }
         }
         buffer_ = CreateCompatibleDC(device);
@@ -57,6 +60,7 @@ public:
                     return;
                 }
                 dc_ = buffer_;
+                glass_ = glass && pixels_ && glassPixels_.size() == static_cast<size_t>(w * h);
                 SetViewportOrgEx(dc_, -area.left, -area.top, nullptr);
             }
         }
@@ -154,7 +158,7 @@ public:
         });
     }
     void polyline(std::span<POINT> points, COLORREF color) {
-        if (points.size() < 2) return;
+        if (!dc_ || points.size() < 2 || points.size() > INT_MAX || IsRectEmpty(&area_)) return;
         const auto pen = CreatePen(PS_SOLID, std::max(1, scaled(2, dpi_)), color);
         if (!pen) return;
         const auto old = SelectObject(dc_, pen);
@@ -166,10 +170,14 @@ public:
         DeleteObject(pen);
     }
     void aaPolyline(std::span<const std::pair<float, float>> points, COLORREF color, float strokeWidth, RECT clipRect) {
-        if (points.size() < 2) return;
+        // 排除空裁剪区、非有限坐标和转换为整数会溢出的输入。
+        if (!dc_ || points.size() < 2 || points.size() > INT_MAX || IsRectEmpty(&area_) ||
+            IsRectEmpty(&clipRect) || !(strokeWidth > 0 && strokeWidth < 65536)) return;
+        for (const auto& [x, y] : points)
+            if (!(std::abs(x) < 1e8f && std::abs(y) < 1e8f)) return;
         if (!pixels_) {
             std::vector<POINT> fallback;
-            fallback.reserve(points.size());
+            try { fallback.reserve(points.size()); } catch (...) { return; }
             for (const auto& [fx, fy] : points) {
                 fallback.push_back({static_cast<LONG>(std::lround(fx)), static_cast<LONG>(std::lround(fy))});
             }
@@ -205,7 +213,9 @@ public:
         if (maxX <= minX || maxY <= minY) return;
 
         const int boxW = maxX - minX;
-        std::vector<std::uint8_t> cov(static_cast<size_t>(boxW) * (maxY - minY), 0);
+        std::vector<std::uint8_t> cov;
+        try { cov.resize(static_cast<size_t>(boxW) * (maxY - minY)); }
+        catch (...) { return; }
         for (size_t i = 1; i < points.size(); ++i) {
             const float ax = points[i - 1].first, ay = points[i - 1].second;
             const float bx = points[i].first, by = points[i].second;
@@ -247,6 +257,8 @@ public:
         }
     }
     void aaDot(float cx, float cy, float radius, COLORREF color, RECT clipRect) {
+        if (!dc_ || IsRectEmpty(&area_) || IsRectEmpty(&clipRect) ||
+            !(radius > 0 && radius < 65536 && std::abs(cx) < 1e8f && std::abs(cy) < 1e8f)) return;
         if (!pixels_) {
             const auto rx = static_cast<int>(std::lround(cx - radius));
             const auto ry = static_cast<int>(std::lround(cy - radius));
@@ -334,7 +346,7 @@ private:
         shade(rect, color, opacity, true);
     }
     void shade(RECT rect, COLORREF color, BYTE opacity, bool masked) {
-        if (!opacity || IsRectEmpty(&rect)) return;
+        if (!glass_ || !pixels_ || !opacity || !IntersectRect(&rect, &rect, &area_)) return;
         const int stride = area_.right - area_.left;
         const auto r = GetRValue(color), g = GetGValue(color), b = GetBValue(color);
         for (LONG y = rect.top; y < rect.bottom; ++y) {
@@ -522,6 +534,7 @@ bool theme::buttonHovered(HWND window) {
 }
 
 void theme::styleList(HWND window) {
+    if (!window) return;
     SetWindowTheme(window, darkMode ? L"DarkMode_Explorer" : L"Explorer", nullptr);
     ListView_SetBkColor(window, paper);
     ListView_SetTextBkColor(window, paper);
@@ -953,7 +966,7 @@ void App::paintFlyout() {
         const auto pendStr = L"排队 " + (sampled ? std::to_wstring(flyoutPending_.size()) : L"—");
         const int runW = p.textWidth(runStr, Font::Detail);
         const int pendW = p.textWidth(pendStr, Font::Detail);
-        const int statusW = std::clamp(runW + pendW + 46, 80, header.statusWidth);
+        const int statusW = std::clamp(runW + pendW + 46, 80, std::max(80, header.statusWidth));
         p.box(header.margin, header.chipTop, statusW, header.chipHeight, pillBg, hairline, 14);
         const int midY = header.chipTop + (header.chipHeight - 6) / 2;
         p.dot(header.margin + 10, midY, green, 6);
@@ -1100,7 +1113,8 @@ void App::paintFlyout() {
                 const int skipped = std::max(0, (viewTop - top) / rowH);
                 for (int i = skipped, y = top + skipped * rowH; i < count && y < viewBottom;
                      ++i, y += rowH) {
-                    const auto& row = flyoutRow(begin + i);
+                    const auto row = flyoutRow(begin + i);
+                    if (!row.server || !row.job) continue;
                     const auto& job = *row.job;
                     const bool hot = hovered == begin + i;
                     const bool isRunning = job.running();
@@ -1126,7 +1140,7 @@ void App::paintFlyout() {
                     }
                     if (hot) rowBg = blend(rowBg, ink, darkMode ? 7 : 4);
 
-                    const int cardX = 14, cardW = w - 28, cardH = rowH - 5;
+                    const int cardX = 14, cardW = std::max(0, w - 28), cardH = rowH - 5;
                     p.box(cardX, y, cardW, cardH, rowBg, rowEdge, 10, p.glass() ? 225 : 255, 255);
 
                     std::optional<double> ratio;

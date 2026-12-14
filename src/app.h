@@ -1,6 +1,7 @@
 #pragma once
 
 #include "monitor.h"
+#include "ntfy.h"
 #include "vasp.h"
 #include <commctrl.h>
 #include <algorithm>
@@ -23,7 +24,7 @@ enum Command : int {
     Refresh = 1000, Pause, Settings = 1003, Jobs, Partitions, Servers, Filter, AddServer,
     EditServer, VerifyServer, RemoveServer, Open = 1013, Quit, FirstServer, Table, ImportServers, FirstImport,
     ShowStatus, ConfigureServers, ClearFinished, ExpandFinished, JumpFinished, PreviousNodes, NextNodes,
-    PinFlyout, CloseFlyout, ToggleRefreshOnView
+    PinFlyout, CloseFlyout, ToggleRefreshOnView, ToggleAutoRefresh
 };
 
 enum class Page { Jobs, Partitions, Servers };
@@ -131,7 +132,7 @@ private:
     int flyoutRowTop(int index) const;
     RECT flyoutRowRect(int index) const;
     RECT flyoutDismissRect(int index) const;
-    const Row& flyoutRow(int index) const;
+    Row flyoutRow(int index) const;
     int flyoutHoverRow(POINT point) const;
     bool flyoutOnDismiss(int index, POINT point) const;
     int flyoutRowHeight() const;
@@ -142,6 +143,7 @@ private:
     void toggleFlyoutServer(const std::wstring& id);
     void clearFinished(const Row* row = nullptr);
     void clearFinishedFlyout();
+    void dismissFinished(const std::vector<Row>& rows, bool clearAll = false);
     void dismissAwaiting(const Row& row);
     void showJobMenu(HWND owner, const Row& row, POINT screenPt);
     void showServerColorMenu(HWND owner, const std::wstring& serverId, POINT screenPt);
@@ -210,6 +212,8 @@ private:
     Fonts mainFonts_, flyoutFonts_;
     VaspWindow convergence_{instance_};
     Monitor monitor_;
+    Ntfy ntfy_;
+    ULONGLONG lastViewOrSample_ = 0; // 统一使用单调时钟防抖
     unsigned generation_ = 0;
     Page page_ = Page::Jobs;
     int jobFilter_ = 0;

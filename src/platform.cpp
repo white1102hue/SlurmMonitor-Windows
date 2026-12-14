@@ -1,4 +1,5 @@
 #include "platform.h"
+#include "ntfy.h"
 
 #include <objbase.h>
 #include <shlobj.h>
@@ -233,9 +234,9 @@ std::wstring completionKey(std::wstring_view server, std::wstring_view job, std:
 }
 
 void pruneDismissed(Config& config, std::time_t now) {
-    // Demo IDs are short and kept in memory only.
+    // 演示服务器的短 ID 也按结束时间清理，删除记录独立保留。
     std::erase_if(config.dismissed, [&](const auto& key) {
-        return accountingTime(std::wstring_view(key).substr(key.find_last_of(L'/') + 1)) <= now - historyWindow;
+        return accountingTime(std::wstring_view(key).substr(key.find_last_of(L'/') + 1)) <= now - dismissalWindow;
     });
 }
 
@@ -258,6 +259,16 @@ Config loadConfig(const std::wstring& path) {
     config.notifications = get(L"notifications", config.notifications) != 0;
     config.paused = get(L"paused", config.paused) != 0;
     config.refreshOnView = get(L"refreshOnView", config.refreshOnView) != 0;
+    // 旧版本的“仅查看”隐含关闭定时刷新。
+    config.autoRefresh = get(L"autoRefresh", !config.refreshOnView) != 0;
+    config.ntfyTopic = ini(path, L"settings", L"ntfyTopic");
+    config.ntfyToken = ini(path, L"settings", L"ntfyToken");
+    if (validNtfy(config.ntfyTopic, config.ntfyToken)) {
+        config.ntfyEnabled = get(L"ntfyEnabled", 0) != 0 && !config.ntfyTopic.empty();
+    } else {
+        config.ntfyTopic.clear();
+        config.ntfyToken.clear();
+    }
     config.refreshWindowEnabled = get(L"refreshWindowEnabled", config.refreshWindowEnabled) != 0;
     config.refreshStartHour = std::clamp(get(L"refreshStartHour", config.refreshStartHour), 0, 23);
     config.refreshEndHour = std::clamp(get(L"refreshEndHour", config.refreshEndHour), 1, 24);
@@ -275,7 +286,7 @@ Config loadConfig(const std::wstring& path) {
     }
     auto selected = ini(path, L"settings", L"selectedServer");
     if (guidValid(selected)) config.selectedServer = std::move(selected);
-    const auto cutoff = std::time(nullptr) - historyWindow;
+    const auto cutoff = std::time(nullptr) - dismissalWindow;
     const auto dismissedCount = std::clamp(get(L"dismissedCount", 0), 0, static_cast<int>(dismissalLimit));
     for (int i = 0; i < dismissedCount; ++i) {
         const auto name = std::to_wstring(i);
@@ -320,6 +331,7 @@ Config loadConfig(const std::wstring& path) {
 }
 
 bool saveConfig(const std::wstring& path, const Config& config) {
+    if (!validNtfy(config.ntfyTopic, config.ntfyToken) || (config.ntfyEnabled && config.ntfyTopic.empty())) return false;
     if (path.empty() || config.servers.size() > Config::maximumServers ||
         (!config.selectedServer.empty() && !guidValid(config.selectedServer))) return false;
     for (const auto& server : config.servers) {
@@ -341,6 +353,10 @@ bool saveConfig(const std::wstring& path, const Config& config) {
     number(L"interval", config.interval);
     number(L"notifications", config.notifications);
     number(L"paused", config.paused);
+    number(L"autoRefresh", config.autoRefresh);
+    number(L"ntfyEnabled", config.ntfyEnabled);
+    put(L"ntfyTopic", config.ntfyTopic);
+    put(L"ntfyToken", config.ntfyToken);
     number(L"refreshOnView", config.refreshOnView);
     number(L"refreshWindowEnabled", config.refreshWindowEnabled);
     number(L"refreshStartHour", std::clamp(config.refreshStartHour, 0, 23));
@@ -358,7 +374,7 @@ bool saveConfig(const std::wstring& path, const Config& config) {
     if (flyoutServers.size() > static_cast<size_t>(Config::maximumServers)) return false;
     std::sort(flyoutServers.begin(), flyoutServers.end());
     number(L"flyoutServerCount", static_cast<int>(flyoutServers.size()));
-    const auto cutoff = std::time(nullptr) - historyWindow;
+    const auto cutoff = std::time(nullptr) - dismissalWindow;
     std::vector<std::wstring_view> dismissed;
     for (const auto& key : config.dismissed) {
         if (validDismissal(key, cutoff)) dismissed.push_back(key);

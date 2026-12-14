@@ -33,7 +33,9 @@ struct ServerDraft {
 };
 
 struct SettingsDraft {
+    Ntfy& sender;
     Config config;
+    std::shared_ptr<NtfyResult> test;
     bool startup = false;
     bool demo = false;
 };
@@ -182,7 +184,12 @@ INT_PTR CALLBACK settingsDialog(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         SetWindowLongPtrW(window, DWLP_USER, lp);
         SendMessageW(window, DM_SETDEFID, IDOK, 0);
         SetDlgItemInt(window, IDC_INTERVAL, draft->config.interval, FALSE);
-        SendDlgItemMessageW(window, IDC_INTERVAL, EM_SETLIMITTEXT, 5, 0);
+        SendDlgItemMessageW(window, IDC_INTERVAL, EM_SETLIMITTEXT, 6, 0);
+        CheckDlgButton(window, IDC_AUTO_REFRESH, draft->config.autoRefresh ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(window, IDC_NTFY_ENABLED, draft->config.ntfyEnabled ? BST_CHECKED : BST_UNCHECKED);
+        SetDlgItemTextW(window, IDC_NTFY_TOPIC, draft->config.ntfyTopic.c_str());
+        SetDlgItemTextW(window, IDC_NTFY_TOKEN, draft->config.ntfyToken.c_str());
+        EnableWindow(GetDlgItem(window, IDC_NTFY_TEST), !draft->demo);
         CheckDlgButton(window, IDC_REFRESH_ON_VIEW, draft->config.refreshOnView ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_REFRESH_WINDOW, draft->config.refreshWindowEnabled ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(window, IDC_NOTIFICATIONS, draft->config.notifications ? BST_CHECKED : BST_UNCHECKED);
@@ -234,38 +241,75 @@ INT_PTR CALLBACK settingsDialog(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
         }
         SendDlgItemMessageW(window, IDC_CARD_SCALE, CB_SETCURSEL, selected, 0);
         const auto syncControls = [window]() {
-            const bool viewOnly = IsDlgButtonChecked(window, IDC_REFRESH_ON_VIEW) == BST_CHECKED;
+            const bool automatic = IsDlgButtonChecked(window, IDC_AUTO_REFRESH) == BST_CHECKED;
             const bool winOn = IsDlgButtonChecked(window, IDC_REFRESH_WINDOW) == BST_CHECKED;
-            EnableWindow(GetDlgItem(window, IDC_INTERVAL), !viewOnly);
-            EnableWindow(GetDlgItem(window, IDC_REFRESH_WINDOW), !viewOnly);
-            EnableWindow(GetDlgItem(window, IDC_WINDOW_START), !viewOnly && winOn);
-            EnableWindow(GetDlgItem(window, IDC_WINDOW_END), !viewOnly && winOn);
+            EnableWindow(GetDlgItem(window, IDC_INTERVAL), automatic);
+            EnableWindow(GetDlgItem(window, IDC_REFRESH_WINDOW), automatic);
+            EnableWindow(GetDlgItem(window, IDC_WINDOW_START), automatic && winOn);
+            EnableWindow(GetDlgItem(window, IDC_WINDOW_END), automatic && winOn);
         };
         syncControls();
         EnableWindow(GetDlgItem(window, IDC_AUTOSTART), !draft->demo);
         return TRUE;
     }
+    // 定时器只读取本次对话框的结果，不投递包含裸指针的跨线程消息。
+    constexpr UINT_PTR testTimer = 17;
+    if (msg == WM_DESTROY) KillTimer(window, testTimer);
+    if (msg == WM_TIMER && wp == testTimer && draft && draft->test && draft->test->ready.load()) {
+        KillTimer(window, testTimer);
+        auto result = std::move(draft->test);
+        SetDlgItemTextW(window, IDC_NTFY_RESULT, result->message.empty() ? L"推送失败，内部错误。" : result->message.c_str());
+        EnableWindow(GetDlgItem(window, IDC_NTFY_TEST), TRUE);
+        return TRUE;
+    }
     if (msg != WM_COMMAND || !draft) return FALSE;
     const auto checked = [window](int id) { return IsDlgButtonChecked(window, id) == BST_CHECKED; };
     switch (LOWORD(wp)) {
-    case IDC_REFRESH_ON_VIEW:
+    case IDC_AUTO_REFRESH:
     case IDC_REFRESH_WINDOW:
         if (HIWORD(wp) == BN_CLICKED) {
-            const bool viewOnly = checked(IDC_REFRESH_ON_VIEW);
+            const bool automatic = checked(IDC_AUTO_REFRESH);
             const bool winOn = checked(IDC_REFRESH_WINDOW);
-            EnableWindow(GetDlgItem(window, IDC_INTERVAL), !viewOnly);
-            EnableWindow(GetDlgItem(window, IDC_REFRESH_WINDOW), !viewOnly);
-            EnableWindow(GetDlgItem(window, IDC_WINDOW_START), !viewOnly && winOn);
-            EnableWindow(GetDlgItem(window, IDC_WINDOW_END), !viewOnly && winOn);
+            EnableWindow(GetDlgItem(window, IDC_INTERVAL), automatic);
+            EnableWindow(GetDlgItem(window, IDC_REFRESH_WINDOW), automatic);
+            EnableWindow(GetDlgItem(window, IDC_WINDOW_START), automatic && winOn);
+            EnableWindow(GetDlgItem(window, IDC_WINDOW_END), automatic && winOn);
         }
         return TRUE;
+    case IDC_NTFY_TEST:
     case IDOK: {
+        const bool testing = LOWORD(wp) == IDC_NTFY_TEST;
+        if (testing && (draft->test || draft->demo)) return TRUE;
+        auto& config = draft->config;
+        config.ntfyTopic = field(window, IDC_NTFY_TOPIC);
+        config.ntfyToken = field(window, IDC_NTFY_TOKEN);
+        config.ntfyEnabled = checked(IDC_NTFY_ENABLED);
+        if (!validNtfy(config.ntfyTopic, config.ntfyToken) ||
+            ((testing || config.ntfyEnabled) && config.ntfyTopic.empty())) {
+            SetDlgItemTextW(window, IDC_NTFY_RESULT, L"请填写有效的 Topic 或完整 URL，检查 Token 及空格、换行。");
+            return TRUE;
+        }
+        if (testing) {
+            draft->test = std::make_shared<NtfyResult>();
+            if (!SetTimer(window, testTimer, 150, nullptr) ||
+                !draft->sender.push(config, L"Slurm 测试", L"手机通知测试成功。", draft->test)) {
+                KillTimer(window, testTimer);
+                draft->test.reset();
+                SetDlgItemTextW(window, IDC_NTFY_RESULT, L"推送失败，队列已满或无法启动后台任务。");
+            } else {
+                EnableWindow(GetDlgItem(window, IDC_NTFY_TEST), FALSE);
+                SetDlgItemTextW(window, IDC_NTFY_RESULT, L"正在发送测试通知…");
+            }
+            return TRUE;
+        }
+        config.autoRefresh = checked(IDC_AUTO_REFRESH);
         const bool refreshOnView = checked(IDC_REFRESH_ON_VIEW);
         int interval = draft->config.interval;
-        if (!refreshOnView) {
+        if (config.autoRefresh) {
             interval = static_cast<int>(GetDlgItemInt(window, IDC_INTERVAL, nullptr, FALSE));
             if (interval < Config::minimumInterval || interval > Config::maximumInterval) {
-                message(window, L"请输入 3–86400 秒之间的刷新间隔。");
+                message(window, L"请输入 " + std::to_wstring(Config::minimumInterval) + L"–" +
+                                std::to_wstring(Config::maximumInterval) + L" 秒之间的刷新间隔。");
                 return TRUE;
             }
         }
@@ -306,6 +350,39 @@ std::wstring rowKey(const Row& row) {
     return row.server->id;
 }
 
+// 数组和异构作业保留各自的 ID，避免通过原始 ID 误匹配其他任务。
+std::wstring_view dismissalAlias(const Job& job) {
+    if (job.rawId == job.id || job.id.find_first_of(L"_+[") != std::wstring::npos) return {};
+    return job.rawId;
+}
+
+bool isDismissed(std::wstring_view serverId, const Job& job, const std::unordered_set<std::wstring>& dismissed) {
+    if (dismissed.empty()) return false;
+    if (dismissed.contains(completionKey(serverId, job.id, job.end))) return true;
+    const auto ended = job.end.empty() ? job.awaitingSince : accountingTime(job.end);
+    if (ended <= 0) return false;
+
+    // 兼容临时结束时间与 sacct 返回时间的偏差，同时保留服务器和作业的匹配约束。
+    constexpr std::time_t tolerance = 24 * 60 * 60;
+    const auto alias = dismissalAlias(job);
+    return std::any_of(dismissed.begin(), dismissed.end(), [&](std::wstring_view key) {
+        const auto first = key.find(L'/'), last = key.rfind(L'/');
+        if (first == last) return false;
+        const auto id = key.substr(first + 1, last - first - 1);
+        if (id != job.id && (alias.empty() || id != alias)) return false;
+        if (!sameServerId(key.substr(0, first), serverId)) return false;
+        const auto stamp = accountingTime(key.substr(last + 1));
+        return stamp > 0 && std::abs(std::difftime(ended, stamp)) <= tolerance;
+    });
+}
+
+std::wstring refreshHours(const Config& config) {
+    wchar_t hours[16]{};
+    std::swprintf(hours, ARRAYSIZE(hours), L"%02d:00–%02d:00",
+                  std::clamp(config.refreshStartHour, 0, 23), std::clamp(config.refreshEndHour, 1, 24));
+    return hours;
+}
+
 const wchar_t* buttonName(int command) {
     switch (command) {
     case Refresh: return L"刷新";
@@ -342,7 +419,7 @@ App::App(HINSTANCE instance, bool demo, std::wstring file)
             }
             const auto before = it->second.size();
             std::erase_if(it->second, [&](const Job& job) {
-                return config_.dismissed.contains(completionKey(it->first, job.id, job.end));
+                return isDismissed(it->first, job, config_.dismissed);
             });
             if (it->second.size() != before) dirty = true;
             if (it->second.empty()) it = persistedFinished_.erase(it);
@@ -442,6 +519,15 @@ LRESULT CALLBACK App::mainProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 LRESULT App::mainMessage(UINT msg, WPARAM wp, LPARAM lp) {
+    // 销毁期间禁止重新启动采集或创建托盘窗口。
+    if (closing_ && (msg == WM_TIMER || msg == trayMessage || msg == trayMenuMessage ||
+                     msg == openMessage || msg == taskbarCreated_)) return 0;
+    if (msg == WM_NCDESTROY) {
+        const auto window = main_;
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        main_ = nullptr;
+        return DefWindowProcW(window, msg, wp, lp);
+    }
     if (msg == taskbarCreated_ && taskbarCreated_) {
         putTrayIcon();
         if (!inTray_ && !IsWindowVisible(main_)) showDashboard();
@@ -474,6 +560,7 @@ LRESULT App::mainMessage(UINT msg, WPARAM wp, LPARAM lp) {
             trustStop_.reset();
             trustId_.clear();
             redraw();
+            if (!closing_) message(main_, L"SSH 主机核验异常或无法投递结果。");
         }
         if (wp == historyTimer) {
             const auto cutoff = std::time(nullptr) - historyWindow;
@@ -630,11 +717,11 @@ void App::setupColumns() {
 }
 
 LRESULT App::listNotification(NMHDR* header) {
-    if (header->hwndFrom != list_) return 0;
+    if (!header || !list_ || header->hwndFrom != list_) return 0;
     switch (header->code) {
     case LVN_GETDISPINFOW: {
         auto& item = reinterpret_cast<NMLVDISPINFOW*>(header)->item;
-        if ((item.mask & LVIF_TEXT) && item.pszText && item.cchTextMax > 0) {
+        if ((item.mask & LVIF_TEXT) && item.pszText && item.pszText != LPSTR_TEXTCALLBACKW && item.cchTextMax > 0) {
             item.pszText[0] = L'\0';
             if (item.iItem >= 0 && item.iItem < static_cast<int>(rows_.size())) {
                 const auto text = rowText(rows_[item.iItem], item.iSubItem);
@@ -691,6 +778,7 @@ LRESULT App::listNotification(NMHDR* header) {
         if (draw.nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
             draw.clrText = theme::body;
             const auto index = draw.nmcd.dwItemSpec;
+            if (index >= rows_.size() || !rows_[index].server) return CDRF_DODEFAULT;
             if (ListView_GetItemState(list_, static_cast<int>(index), LVIS_SELECTED)) {
                 draw.clrTextBk = theme::blueTint;
                 return CDRF_DODEFAULT;
@@ -728,6 +816,7 @@ const Row* App::selected() const {
 }
 
 std::wstring App::rowText(const Row& row, int column) const {
+    if (!row.server || column < 0 || column >= (page_ == Page::Jobs ? 8 : page_ == Page::Partitions ? 5 : 6)) return {};
     if (!column) return row.server->name;
     if (const auto* j = row.job) {
         switch (column) {
@@ -787,14 +876,19 @@ std::wstring App::status() const {
         return incomplete ? std::to_wstring(incomplete) + L" 台服务器待配置" : L"没有启用的服务器";
     }
     if (refreshing_) return L"正在采集…";
-    if (config_.refreshOnView) {
+    if (!config_.autoRefresh) {
         if (overview_.issues) return std::to_wstring(overview_.issues) + L" 台服务器异常";
-        return overview_.latest ? L"按需刷新" : L"按需刷新 · 点击查看更新";
+        return config_.refreshOnView ? L"点击查看时刷新" : L"仅手动刷新";
+    }
+    // 非刷新时段没有首轮样本时，也明确显示当前调度状态。
+    if (config_.refreshWindowEnabled && !withinRefreshWindow(config_, std::time(nullptr))) {
+        return L"非刷新时段 · " + refreshHours(config_);
     }
     if (!overview_.online && !overview_.issues) return L"正在采集…";
     if (overview_.issues) return std::to_wstring(overview_.issues) + L" 台服务器异常";
     if (overview_.partial) return L"部分数据暂不可用";
-    return std::to_wstring(overview_.online) + L" / " + std::to_wstring(overview_.enabled) + L" 台在线";
+    return std::to_wstring(overview_.online) + L" / " + std::to_wstring(overview_.enabled) + L" 台在线" +
+           (config_.refreshOnView ? L" · 定时及查看刷新" : L" · 定时刷新");
 }
 
 std::wstring App::jobTally() const {
@@ -834,13 +928,12 @@ std::wstring App::footer() const {
     if (page_ == Page::Partitions) return L"选择分区查看该服务器的采样时间和状态";
     if (overview_.issues) return L"采集异常时保留最近一份数据。可在「服务器」页查看详情。";
     if (page_ == Page::Jobs && jobFilter_ == 3) return L"最近 2 小时结束的作业";
-    auto text = L"最近成功  " + timeText(overview_.latest) + L"     ·     刷新间隔  " +
-                std::to_wstring(config_.interval) + L" 秒";
-    if (config_.refreshWindowEnabled && !config_.refreshOnView) {
-        wchar_t winBuf[32]{};
-        std::swprintf(winBuf, ARRAYSIZE(winBuf), L" · 时段 %02d:00–%02d:00",
-                      std::clamp(config_.refreshStartHour, 0, 23), std::clamp(config_.refreshEndHour, 1, 24));
-        text += winBuf;
+    auto text = L"最近成功  " + timeText(overview_.latest);
+    if (config_.autoRefresh) text += L" · 每 " + std::to_wstring(config_.interval) + L" 秒刷新";
+    if (config_.refreshOnView) text += L" · 点击查看时刷新";
+    else if (!config_.autoRefresh) text += L" · 仅手动刷新";
+    if (config_.refreshWindowEnabled && config_.autoRefresh) {
+        text += L" · 时段 " + refreshHours(config_);
     }
     return text;
 }
@@ -885,14 +978,12 @@ void App::updateOverview() {
         };
         if (const auto saved = persistedFinished_.find(server.id); saved != persistedFinished_.end()) {
             for (const auto& job : saved->second) {
-                const auto key = completionKey(server.id, job.id, job.end);
-                if (!config_.dismissed.contains(key)) addIds(recentIds, job);
+                if (!isDismissed(server.id, job, config_.dismissed)) addIds(recentIds, job);
             }
         }
         if (data) {
             for (const auto& job : data->recent) {
-                const auto key = completionKey(server.id, job.id, job.end);
-                if (!config_.dismissed.contains(key)) addIds(recentIds, job);
+                if (!isDismissed(server.id, job, config_.dismissed)) addIds(recentIds, job);
             }
             if (!data->error.empty()) ++overview_.issues;
             else {
@@ -910,6 +1001,7 @@ void App::updateOverview() {
             for (const auto& job : data->awaiting) {
                 if (job.awaitingSince <= cutoff) continue;
                 if (matchesIds(shownActiveIds, job) || matchesIds(recentIds, job)) continue;
+                if (isDismissed(server.id, job, config_.dismissed)) continue;
                 const auto key = server.id + L"|" + job.id;
                 const auto dismissed = dismissedAwaiting_.find(key);
                 if (dismissed != dismissedAwaiting_.end() && job.awaitingSince <= dismissed->second) continue;
@@ -923,6 +1015,7 @@ void App::updateOverview() {
             }
         }
         const auto finishedSuppressed = [&](const Job& job) {
+            if (isDismissed(server.id, job, config_.dismissed)) return true;
             const auto d = dismissedAwaiting_.find(server.id + L"|" + job.id);
             if (d == dismissedAwaiting_.end()) return false;
             const auto stamp = job.awaitingSince > 0 ? job.awaitingSince : accountingTime(job.end);
@@ -933,8 +1026,7 @@ void App::updateOverview() {
             for (const auto& job : saved->second) {
                 if (matchesIds(shownActiveIds, job) || finishedSuppressed(job)) continue;
                 if (job.state == L"ENDED_UNCONFIRMED" && confirmedIds.contains(job.id)) continue;
-                auto key = completionKey(server.id, job.id, job.end);
-                if (!config_.dismissed.contains(key) && seen.insert(std::move(key)).second) {
+                if (seen.insert(completionKey(server.id, job.id, job.end)).second) {
                     overview_.recent.push_back({&server, &job});
                 }
             }
@@ -943,8 +1035,7 @@ void App::updateOverview() {
             for (const auto& job : data->recent) {
                 if (accountingTime(job.end) <= cutoff) continue;
                 if (matchesIds(shownActiveIds, job) || finishedSuppressed(job)) continue;
-                auto key = completionKey(server.id, job.id, job.end);
-                if (!config_.dismissed.contains(key) && seen.insert(std::move(key)).second) {
+                if (seen.insert(completionKey(server.id, job.id, job.end)).second) {
                     overview_.recent.push_back({&server, &job});
                 }
             }
@@ -1056,6 +1147,7 @@ void App::updateServerActions(const Row* row) {
 }
 
 void App::redraw() {
+    if (closing_ || !main_) return;
     updateOverview();
     updateRows();
     if (flyout_ && IsWindowVisible(flyout_)) {
@@ -1070,12 +1162,17 @@ void App::redraw() {
         }
     }
     InvalidateRect(main_, nullptr, FALSE);
-    for (const auto id : mainButtons) InvalidateRect(GetDlgItem(main_, id), nullptr, FALSE);
+    // InvalidateRect 收到空 HWND 会重绘整个桌面。
+    for (const auto id : mainButtons)
+        if (const auto control = GetDlgItem(main_, id)) InvalidateRect(control, nullptr, FALSE);
     updateTray();
 }
 
 void App::triggerViewRefresh() {
-    if (!demo_ && config_.refreshOnView && !config_.paused && overview_.enabled && !refreshing_) {
+    const auto now = GetTickCount64();
+    if (!closing_ && !demo_ && config_.refreshOnView && !config_.paused && overview_.enabled && !refreshing_ &&
+        (!lastViewOrSample_ || now - lastViewOrSample_ >= 3000) && !monitor_.sampling()) {
+        lastViewOrSample_ = now;
         collecting();
         redraw();
     }
@@ -1089,7 +1186,7 @@ void App::showDashboard() {
 }
 
 void App::trayEvent(UINT event) {
-    if (trayMenuOpen_) return;
+    if (closing_ || trayMenuOpen_ || !IsWindowEnabled(main_)) return;
     const auto now = GetTickCount64();
     switch (event) {
     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN:
@@ -1123,7 +1220,7 @@ void App::trayEvent(UINT event) {
 }
 
 void App::trayMenu(bool keyboard) {
-    if (trayMenuOpen_) return;
+    if (closing_ || trayMenuOpen_ || !IsWindowEnabled(main_)) return;
     hideFlyout();
     const auto menu = CreatePopupMenu();
     if (!menu) return;
@@ -1132,7 +1229,8 @@ void App::trayMenu(bool keyboard) {
     AppendMenuW(menu, MF_STRING, Open, L"打开主窗口");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (!overview_.enabled || config_.paused ? MF_GRAYED : 0), Refresh, L"立即刷新");
-    AppendMenuW(menu, MF_STRING | (config_.refreshOnView ? MF_CHECKED : 0), ToggleRefreshOnView, L"仅查看时刷新");
+    AppendMenuW(menu, MF_STRING | (config_.refreshOnView ? MF_CHECKED : 0), ToggleRefreshOnView, L"点击查看时刷新");
+    AppendMenuW(menu, MF_STRING | (config_.autoRefresh ? MF_CHECKED : 0), ToggleAutoRefresh, L"定时自动刷新");
     AppendMenuW(menu, MF_STRING, Pause, config_.paused ? L"继续监控" : L"暂停监控");
     AppendMenuW(menu, MF_STRING, Settings, L"设置");
     AppendMenuW(menu, MF_STRING | (overview_.recent.empty() ? MF_GRAYED : 0), ClearFinished, L"清除已完成记录");
@@ -1154,6 +1252,7 @@ void App::trayMenu(bool keyboard) {
     const auto chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, main_, nullptr);
     DestroyMenu(menu);
     trayMenuOpen_ = false;
+    if (closing_) return;
     PostMessageW(main_, WM_NULL, 0, 0);
     if (chosen == ShowStatus) showFlyout(!keyboard);
     else if (chosen) command(chosen);
@@ -1191,7 +1290,12 @@ void App::updateTray() {
 }
 
 void App::notify(const std::vector<Notice>& notices) {
-    if (!inTray_ || !config_.notifications || notices.empty() || demo_) return;
+    if (closing_ || notices.empty() || demo_) return;
+    // 每条通知均包含服务器、作业名和 ID，状态在标题，详情在正文。
+    if (config_.ntfyEnabled && !config_.ntfyTopic.empty()) {
+        for (const auto& notice : notices) ntfy_.push(config_, notice.title, notice.text);
+    }
+    if (!inTray_ || !config_.notifications) return;
     NOTIFYICONDATAW tray{};
     tray.cbSize = sizeof(tray);
     tray.hWnd = main_;
@@ -1208,6 +1312,7 @@ void App::notify(const std::vector<Notice>& notices) {
 }
 
 bool App::persist(const Config& config) {
+    if (closing_) return false;
     if (!demo_ && !saveConfig(file_, config)) {
         message(main_, L"无法保存本地设置。请检查 LocalAppData 的写入权限。");
         return false;
@@ -1261,10 +1366,12 @@ std::wstring App::refreshStatusText() const {
 }
 
 void App::restart() {
+    if (closing_) return;
     refreshingServers_.clear();
     refreshTotal_ = 0;
     if (!demo_) {
-        if (!config_.paused && !config_.refreshOnView) {
+        // 工作线程会在刷新时段前等待，界面此时不登记正在采集的服务器。
+        if (!config_.paused && config_.autoRefresh && withinRefreshWindow(config_, std::time(nullptr))) {
             for (const auto& server : config_.servers) {
                 if (server.enabled) refreshingServers_.insert(server.id);
             }
@@ -1284,77 +1391,70 @@ void App::restart() {
 }
 
 void App::clearFinished(const Row* row) {
-    if (overview_.recent.empty()) return;
+    if (row) dismissFinished({*row});
+    else dismissFinished(overview_.recent, true);
+}
+
+void App::dismissFinished(const std::vector<Row>& rows, bool clearAll) {
+    if (rows.empty()) return;
     const auto now = std::time(nullptr);
     auto replacement = config_;
     pruneDismissed(replacement, now);
     struct DismissTarget {
-        std::wstring serverId, jobId, rawId, key;
-        std::time_t stamp = 0;
+        std::wstring serverId, jobId, alias;
+        std::time_t stamp;
     };
     std::vector<DismissTarget> targets;
-    const auto capture = [&](const Row& item) {
-        auto key = completionKey(item.server->id, item.job->id, item.job->end);
-        replacement.dismissed.insert(key);
+    targets.reserve(rows.size());
+    // 先复制行标识并保存删除记录，后续更新容器会使界面行失效。
+    for (const auto& item : rows) {
+        const auto alias = dismissalAlias(*item.job);
+        replacement.dismissed.insert(completionKey(item.server->id, item.job->id, item.job->end));
+        if (!alias.empty()) replacement.dismissed.insert(completionKey(item.server->id, alias, item.job->end));
         const auto stamp = std::max(now, std::max(item.job->awaitingSince, accountingTime(item.job->end)));
-        targets.push_back({item.server->id, item.job->id, item.job->rawId, std::move(key), stamp});
-    };
-    if (row) {
-        capture(*row);
-    } else {
-        targets.reserve(overview_.recent.size());
-        for (const auto& item : overview_.recent) capture(item);
+        targets.push_back({item.server->id, item.job->id, std::wstring(alias), stamp});
     }
     if (replacement.dismissed.size() > dismissalLimit) {
         message(main_, L"已达到近期清除记录上限。部分记录过期后可继续清除。");
         return;
     }
-    if (persist(replacement)) {
-        const auto markSuppressed = [&](std::wstring_view srv, std::wstring_view id, std::time_t stamp) {
-            if (id.empty()) return;
-            auto& entry = dismissedAwaiting_[std::wstring(srv) + L"|" + std::wstring(id)];
-            entry = std::max(entry, stamp);
+    if (!persist(replacement)) return;
+    discardRows();
+    bool removed = false;
+    for (const auto& target : targets) {
+        const auto markAwaiting = [&](const std::wstring& id) {
+            auto& stamp = dismissedAwaiting_[target.serverId + L"|" + id];
+            stamp = std::max(stamp, target.stamp);
         };
-        bool removed = false;
-        if (row && !targets.empty()) {
-            const auto& t = targets.front();
-            markSuppressed(t.serverId, t.jobId, t.stamp);
-            if (!t.rawId.empty() && t.rawId != t.jobId &&
-                !t.jobId.starts_with(t.rawId + L"_") && !t.jobId.starts_with(t.rawId + L"+")) {
-                markSuppressed(t.serverId, t.rawId, t.stamp);
-            }
-            if (auto snap = snapshots_.find(t.serverId); snap != snapshots_.end()) {
-                std::erase_if(snap->second.recent, [&](const Job& job) {
-                    return completionKey(t.serverId, job.id, job.end) == t.key ||
-                           (job.state == L"ENDED_UNCONFIRMED" && job.id == t.jobId);
-                });
-            }
-            if (auto it = persistedFinished_.find(t.serverId); it != persistedFinished_.end()) {
-                const auto before = it->second.size();
-                std::erase_if(it->second, [&](const Job& job) {
-                    return completionKey(t.serverId, job.id, job.end) == t.key ||
-                           (job.state == L"ENDED_UNCONFIRMED" && job.id == t.jobId);
-                });
-                removed = it->second.size() != before;
-                if (it->second.empty()) persistedFinished_.erase(it);
-            }
-        } else {
-            for (const auto& t : targets) {
-                markSuppressed(t.serverId, t.jobId, t.stamp);
-                if (!t.rawId.empty() && t.rawId != t.jobId &&
-                    !t.jobId.starts_with(t.rawId + L"_") && !t.jobId.starts_with(t.rawId + L"+")) {
-                    markSuppressed(t.serverId, t.rawId, t.stamp);
-                }
-            }
-            for (auto& [_, snap] : snapshots_) snap.recent.clear();
-            if (!persistedFinished_.empty()) {
-                persistedFinished_.clear();
-                removed = true;
-            }
+        markAwaiting(target.jobId);
+        if (!target.alias.empty()) markAwaiting(target.alias);
+        if (clearAll) continue;
+
+        // 同一服务器内按作业身份清理临时记录、确认记录和旧快照。
+        const auto matches = [&](const Job& job) {
+            const auto alias = dismissalAlias(job);
+            return job.id == target.jobId || (!alias.empty() && alias == target.jobId) ||
+                   (!target.alias.empty() && (job.id == target.alias || alias == target.alias));
+        };
+        if (auto snap = snapshots_.find(target.serverId); snap != snapshots_.end()) {
+            removed |= std::erase_if(snap->second.recent, matches) != 0;
+            removed |= std::erase_if(snap->second.awaiting, matches) != 0;
         }
-        if (removed) saveFinished();
-        redraw();
+        if (auto it = persistedFinished_.find(target.serverId); it != persistedFinished_.end()) {
+            removed |= std::erase_if(it->second, matches) != 0;
+            if (it->second.empty()) persistedFinished_.erase(it);
+        }
     }
+    if (clearAll) {
+        for (auto& [_, snap] : snapshots_) {
+            removed |= !snap.recent.empty();
+            snap.recent.clear();
+        }
+        removed |= !persistedFinished_.empty();
+        persistedFinished_.clear();
+    }
+    if (removed) saveFinished();
+    redraw();
 }
 
 void App::dismissAwaiting(const Row& row) {
@@ -1397,8 +1497,13 @@ void App::pickServerColor(HWND owner, const std::wstring& serverId) {
     flyoutMenuOpen_ = true;
     const bool ok = ChooseColorW(&cc) != FALSE;
     flyoutMenuOpen_ = prevGuard;
-    if (!ok) return;
+    // 模态选色期间服务器列表可能已变更，重新按 ID 定位。
+    if (!ok || closing_) return;
     auto replacement = config_;
+    const auto found = std::find_if(replacement.servers.begin(), replacement.servers.end(),
+        [&](const Server& s) { return sameServerId(s.id, serverId); });
+    if (found == replacement.servers.end()) return;
+    targetIndex = static_cast<size_t>(found - replacement.servers.begin());
     replacement.servers[targetIndex].borderColor = cc.rgbResult;
     replacement.servers[targetIndex].hasBorderColor = true;
     if (persist(replacement)) redraw();
@@ -1440,6 +1545,7 @@ void App::showServerColorMenu(HWND owner, const std::wstring& serverId, POINT sc
     DestroyMenu(menu);
     PostMessageW(owner, WM_NULL, 0, 0);
     flyoutMenuOpen_ = prevGuard;
+    if (closing_ || !IsWindow(owner)) return;
     if (chosen == cmdPickColor) pickServerColor(owner, idCopy);
     else if (chosen == cmdResetColor) resetServerColor(idCopy);
 }
@@ -1465,6 +1571,7 @@ void App::showJobMenu(HWND owner, const Row& row, POINT screenPt) {
     DestroyMenu(menu);
     PostMessageW(owner, WM_NULL, 0, 0);
     flyoutMenuOpen_ = prevGuard;
+    if (closing_ || !IsWindow(owner)) return;
     if (chosen == cmdWinScp) {
         if (const auto err = openInWinScp(srv, job.workDir); !err.empty()) message(owner, err);
     } else if (chosen == cmdXshell) {
@@ -1495,55 +1602,7 @@ void App::clearFinishedFlyout() {
         clearFinished();
         return;
     }
-    if (flyoutRecent_.empty()) return;
-    const auto now = std::time(nullptr);
-    auto replacement = config_;
-    pruneDismissed(replacement, now);
-    struct DismissTarget {
-        std::wstring serverId, jobId, rawId, key;
-        std::time_t stamp = 0;
-    };
-    std::vector<DismissTarget> targets;
-    targets.reserve(flyoutRecent_.size());
-    for (const auto& item : flyoutRecent_) {
-        auto key = completionKey(item.server->id, item.job->id, item.job->end);
-        replacement.dismissed.insert(key);
-        const auto stamp = std::max(now, std::max(item.job->awaitingSince, accountingTime(item.job->end)));
-        targets.push_back({item.server->id, item.job->id, item.job->rawId, std::move(key), stamp});
-    }
-    if (replacement.dismissed.size() > dismissalLimit) {
-        message(main_, L"已达到近期清除记录上限。部分记录过期后可继续清除。");
-        return;
-    }
-    if (persist(replacement)) {
-        bool removed = false;
-        for (const auto& t : targets) {
-            auto& entry = dismissedAwaiting_[t.serverId + L"|" + t.jobId];
-            entry = std::max(entry, t.stamp);
-            if (!t.rawId.empty() && t.rawId != t.jobId &&
-                !t.jobId.starts_with(t.rawId + L"_") && !t.jobId.starts_with(t.rawId + L"+")) {
-                auto& rawEntry = dismissedAwaiting_[t.serverId + L"|" + t.rawId];
-                rawEntry = std::max(rawEntry, t.stamp);
-            }
-            if (auto snap = snapshots_.find(t.serverId); snap != snapshots_.end()) {
-                std::erase_if(snap->second.recent, [&](const Job& job) {
-                    return completionKey(t.serverId, job.id, job.end) == t.key ||
-                           (job.state == L"ENDED_UNCONFIRMED" && job.id == t.jobId);
-                });
-            }
-            if (auto it = persistedFinished_.find(t.serverId); it != persistedFinished_.end()) {
-                const auto before = it->second.size();
-                std::erase_if(it->second, [&](const Job& job) {
-                    return completionKey(t.serverId, job.id, job.end) == t.key ||
-                           (job.state == L"ENDED_UNCONFIRMED" && job.id == t.jobId);
-                });
-                if (it->second.size() != before) removed = true;
-                if (it->second.empty()) persistedFinished_.erase(it);
-            }
-        }
-        if (removed) saveFinished();
-        redraw();
-    }
+    dismissFinished(flyoutRecent_);
 }
 
 std::wstring App::finishedPath() const {
@@ -1559,6 +1618,7 @@ void App::saveFinished() {
 }
 
 void App::command(int id) {
+    if (closing_ || !IsWindowEnabled(main_)) return;
     switch (id) {
     case Open: showDashboard(); break;
     case ShowStatus: showFlyout(); break;
@@ -1572,11 +1632,13 @@ void App::command(int id) {
         }
         break;
     }
+    case ToggleAutoRefresh:
     case ToggleRefreshOnView: {
         auto config = config_;
-        config.refreshOnView = !config.refreshOnView;
+        if (id == ToggleAutoRefresh) config.autoRefresh = !config.autoRefresh;
+        else config.refreshOnView = !config.refreshOnView;
         if (persist(config)) {
-            if (demo_) redraw();
+            if (demo_ || id == ToggleRefreshOnView) redraw();
             else restart();
         }
         break;
@@ -1718,17 +1780,27 @@ void App::removeServer() {
 void App::settings() {
     showDashboard();
     const bool currentStartup = !demo_ && startsWithWindows();
-    SettingsDraft draft{config_, currentStartup, demo_};
+    SettingsDraft draft{ntfy_, config_, {}, currentStartup, demo_};
     if (DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_SETTINGS), main_, settingsDialog,
                         reinterpret_cast<LPARAM>(&draft)) != IDOK) return;
     const bool pollingChanged = config_.interval != draft.config.interval ||
-                                config_.notifications != draft.config.notifications ||
-                                config_.refreshOnView != draft.config.refreshOnView;
+                                config_.autoRefresh != draft.config.autoRefresh ||
+                                config_.refreshWindowEnabled != draft.config.refreshWindowEnabled ||
+                                config_.refreshStartHour != draft.config.refreshStartHour ||
+                                config_.refreshEndHour != draft.config.refreshEndHour;
     const bool scaleChanged = config_.flyoutCardScale != draft.config.flyoutCardScale;
     auto replacement = config_;
     replacement.interval = draft.config.interval;
     replacement.notifications = draft.config.notifications;
+    replacement.autoRefresh = draft.config.autoRefresh;
+    replacement.ntfyEnabled = draft.config.ntfyEnabled;
+    replacement.ntfyTopic = draft.config.ntfyTopic;
+    replacement.ntfyToken = draft.config.ntfyToken;
     replacement.refreshOnView = draft.config.refreshOnView;
+    // 保存时段开关及两端时间，重启的工作线程会使用这组值。
+    replacement.refreshWindowEnabled = draft.config.refreshWindowEnabled;
+    replacement.refreshStartHour = draft.config.refreshStartHour;
+    replacement.refreshEndHour = draft.config.refreshEndHour;
     replacement.flyoutCardScale = draft.config.flyoutCardScale;
     if (!persist(replacement)) return;
     if (scaleChanged && flyout_) flyoutFonts_.load(flyoutDpi_, config_.flyoutCardScale);
@@ -1740,7 +1812,7 @@ void App::settings() {
 }
 
 void App::beginTrust() {
-    if (demo_ || page_ != Page::Servers || !selected() || trustThread_.joinable() ||
+    if (closing_ || demo_ || page_ != Page::Servers || !selected() || trustThread_.joinable() ||
         !serverAddressValid(*selected()->server)) return;
     trustStop_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     if (!trustStop_ || !SetTimer(main_, trustTimer, 250, nullptr)) {
@@ -1754,11 +1826,17 @@ void App::beginTrust() {
     const auto stop = trustStop_.get();
     try {
         trustThread_ = std::thread([this, server, target, stop] {
-            auto result = std::make_unique<TrustResult>(TrustResult{server.id, trustServer(server, stop)});
-            if (PostMessageW(target, trustMessage, 0, reinterpret_cast<LPARAM>(result.get()))) result.release();
-            else trustPostFailed_.store(true);
+            // 包括结果分配失败在内的异常均交回主线程收尾。
+            try {
+                auto result = std::make_unique<TrustResult>(TrustResult{server.id, trustServer(server, stop)});
+                if (PostMessageW(target, trustMessage, 0, reinterpret_cast<LPARAM>(result.get()))) {
+                    result.release();
+                    return;
+                }
+            } catch (...) {}
+            trustPostFailed_.store(true);
         });
-    } catch (const std::system_error&) {
+    } catch (...) {
         KillTimer(main_, trustTimer);
         trustStop_.reset();
         trustId_.clear();
@@ -1771,7 +1849,7 @@ void App::finishTrust(TrustResult* raw) {
     std::unique_ptr<TrustResult> result(raw);
     if (trustThread_.joinable()) trustThread_.join();
     KillTimer(main_, trustTimer);
-    if (closing_) return;
+    if (closing_ || !result) return;
     trustStop_.reset();
     trustId_.clear();
     const auto it = std::find_if(config_.servers.begin(), config_.servers.end(),
@@ -1792,13 +1870,22 @@ void App::finishTrust(TrustResult* raw) {
 
 void App::receive(Update* raw) {
     std::unique_ptr<Update> update(raw);
-    if (update->generation != generation_ || closing_) return;
+    if (!update || update->generation != generation_ || closing_) return;
+    lastViewOrSample_ = GetTickCount64();
     discardRows();
-    snapshots_[update->serverId] = std::move(update->snapshot);
+    // 先过滤后台旧快照及迟到的完成记录，避免重新显示、写盘或发送通知。
+    const auto& serverId = update->serverId;
+    std::unordered_set<std::wstring> dismissedCompletions;
+    std::erase_if(update->snapshot.recent, [&](const Job& job) {
+        if (!isDismissed(serverId, job, config_.dismissed)) return false;
+        dismissedCompletions.insert(completionKey(serverId, job.id, job.end));
+        return true;
+    });
+    const auto& snapshot = snapshots_[serverId] = std::move(update->snapshot);
     if (!demo_) {
-        auto& saved = persistedFinished_[update->serverId];
+        auto& saved = persistedFinished_[serverId];
         bool changed = false;
-        for (const auto& job : snapshots_[update->serverId].recent) {
+        for (const auto& job : snapshot.recent) {
             if (job.state == L"ENDED_UNCONFIRMED") continue;
             const auto before = saved.size();
             std::erase_if(saved, [&](const Job& old) {
@@ -1811,15 +1898,14 @@ void App::receive(Update* raw) {
             if (saved.size() != before) changed = true;
         }
         std::unordered_set<std::wstring> seen;
-        for (const auto& job : saved) seen.insert(completionKey(update->serverId, job.id, job.end));
-        for (const auto& job : snapshots_[update->serverId].recent) {
-            const auto d = dismissedAwaiting_.find(update->serverId + L"|" + job.id);
+        for (const auto& job : saved) seen.insert(completionKey(serverId, job.id, job.end));
+        for (const auto& job : snapshot.recent) {
+            const auto d = dismissedAwaiting_.find(serverId + L"|" + job.id);
             if (d != dismissedAwaiting_.end()) {
                 const auto stamp = job.awaitingSince > 0 ? job.awaitingSince : accountingTime(job.end);
                 if (stamp <= d->second + 300) continue;
             }
-            const auto key = completionKey(update->serverId, job.id, job.end);
-            if (!config_.dismissed.contains(key) && seen.insert(key).second) {
+            if (seen.insert(completionKey(serverId, job.id, job.end)).second) {
                 saved.push_back(job);
                 changed = true;
             }
@@ -1828,15 +1914,15 @@ void App::receive(Update* raw) {
             trimFinishedJobs(persistedFinished_);
             saveFinished();
         } else if (saved.empty()) {
-            persistedFinished_.erase(update->serverId);
+            persistedFinished_.erase(serverId);
         }
     }
-    refreshingServers_.erase(update->serverId);
+    refreshingServers_.erase(serverId);
     refreshing_ = !refreshingServers_.empty();
     if (!refreshing_) refreshTotal_ = 0;
     syncRefreshTimer();
     std::erase_if(update->notices, [&](const auto& notice) {
-        return !notice.completion.empty() && config_.dismissed.contains(notice.completion);
+        return dismissedCompletions.contains(notice.completion) || config_.dismissed.contains(notice.completion);
     });
     redraw();
     notify(update->notices);
@@ -1910,13 +1996,17 @@ void App::quit() {
 void App::openConvergence(HWND anchor, const Row& row) {
     if (row.server && row.job) {
         const bool docked = anchor == flyout_;
-        convergence_.open(anchor, *row.server, *row.job, demo_, docked, docked && config_.flyoutPinned);
+        // 详情窗口创建可能进入嵌套消息循环，持有独立副本。
+        const Server server = *row.server;
+        const Job job = *row.job;
+        convergence_.open(anchor, server, job, demo_, docked, docked && config_.flyoutPinned);
     }
 }
 
 void App::shutdown() {
     if (closing_) return;
     closing_ = true;
+    ntfy_.shutdown();
     convergence_.close();
     if (trustStop_) SetEvent(trustStop_.get());
     monitor_.stop();
@@ -1938,6 +2028,7 @@ void App::shutdown() {
         inTray_ = false;
     }
     if (flyout_) DestroyWindow(flyout_);
+    discardRows();
 }
 
 } // namespace slurm
